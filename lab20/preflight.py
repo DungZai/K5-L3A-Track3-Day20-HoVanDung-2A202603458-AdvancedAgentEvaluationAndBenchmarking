@@ -18,8 +18,6 @@ from pathlib import Path
 
 from benchmarks.tau2_bench_lite import fresh_db_hash
 
-from .common import read_jsonl
-
 TREE_IGNORE_NAMES = {"PIN.json", ".DS_Store"}
 TREE_IGNORE_DIRS = {"__pycache__"}
 TREE_IGNORE_SUFFIXES = {".pyc"}
@@ -168,8 +166,49 @@ def verify_pilot(out_dir: str | Path, expected_tasks: int = 3) -> list[str]:
         (report the offending task_id/trial/attempt);
       * no record ended with an environment problem: status 'error' or termination_reason 'infra_error'.
     """
-    # TODO(Pre-flight 3 – pilot check): implement the pilot checks listed in the docstring
-    raise NotImplementedError("TODO(Pre-flight 3 – pilot check)")
+    results = Path(out_dir) / "results.jsonl"
+    if not results.is_file():
+        return ["missing pilot results.jsonl"]
+    problems, task_ids = [], set()
+    clean_hash = fresh_db_hash()
+    with results.open(encoding="utf-8") as stream:
+        for line_number, line in enumerate(stream, 1):
+            if not line.strip():
+                continue
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                problems.append(f"line {line_number}: malformed JSON")
+                continue
+            if not isinstance(record, dict):
+                problems.append(f"line {line_number}: expected a JSON object")
+                continue
+            task_id = record.get("task_id")
+            if isinstance(task_id, str):
+                task_ids.add(task_id)
+            label = f"line {line_number} ({task_id}/{record.get('trial')}/{record.get('attempt')})"
+            for field, kind in PILOT_REQUIRED.items():
+                value = record.get(field)
+                if isinstance(value, bool) or not isinstance(value, kind):
+                    problems.append(f"{label}: invalid or missing {field}")
+            for field, keys in (("agent_tokens", ("input", "cached_input", "output")),
+                                ("sim_tokens", ("input", "output"))):
+                tokens = record.get(field)
+                if isinstance(tokens, dict):
+                    for key in keys:
+                        if type(tokens.get(key)) is not int:
+                            problems.append(f"{label}: invalid or missing {field}.{key}")
+            status = record.get("status")
+            if isinstance(status, str) and status not in ("pass", "fail", "error"):
+                problems.append(f"{label}: invalid status {status!r}")
+            initial_hash = record.get("initial_db_hash")
+            if isinstance(initial_hash, str) and initial_hash != clean_hash:
+                problems.append(f"{label}: initial_db_hash does not match the fresh DB")
+            if status == "error" or record.get("termination_reason") == "infra_error":
+                problems.append(f"{label}: attempt ended with an environment problem")
+    if len(task_ids) != expected_tasks:
+        problems.append(f"expected {expected_tasks} distinct tasks, found {len(task_ids)}")
+    return problems
 
 
 def should_fallback(health_events: list[dict], spent_usd: float, budget_usd: float,
@@ -184,5 +223,16 @@ def should_fallback(health_events: list[dict], spent_usd: float, budget_usd: flo
     Return (decision, reason) where reason is a short English sentence that mentions the longest streak in
     minutes (1 decimal) or the budget figures.
     """
-    # TODO(Pre-flight 4 – fallback rule): decide whether to switch to BFCL multi-turn
-    raise NotImplementedError("TODO(Pre-flight 4 – fallback rule)")
+    if spent_usd > budget_usd:
+        return True, f"Spend ${spent_usd:.2f} exceeded the ${budget_usd:.2f} budget."
+    events = [(datetime.fromisoformat(event["ts"]), event["ok"]) for event in health_events]
+    events.sort(key=lambda event: event[0])
+    start, longest = None, 0.0
+    for timestamp, ok in events:
+        if ok:
+            start = None
+        else:
+            if start is None:
+                start = timestamp
+            longest = max(longest, (timestamp - start).total_seconds() / 60)
+    return longest > window_min, f"Longest simulator failure streak was {longest:.1f} min (limit {window_min:.1f} min)."
